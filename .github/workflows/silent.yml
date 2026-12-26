@@ -6,11 +6,11 @@ on:
       source_repo:
         description: "Repo source kernel (owner/nama)"
         required: true
-        default: "zixine/kernel-android12-5.10"
+        default: "LoggingNewMemory/ZoyaKernel-android12-5.10"
       source_ref:
         description: "Branch source kernel"
         required: true
-        default: "master"
+        default: "zoyakernel-experimental"
       defconfig:
         description: "Defconfig (isi sesuai source, mis. gki_defconfig)"
         required: true
@@ -217,14 +217,7 @@ jobs:
         run: |
           mkdir -p "$HOME/neutron"
           cd "$HOME/neutron"
-          curl -fsSL --retry 5 https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman -o "$RUNNER_TEMP/antman"
-          ok=false
-          for i in 1 2 3 4 5; do
-            if bash "$RUNNER_TEMP/antman" -S=06092026 && [ -x bin/clang ]; then ok=true; break; fi
-            echo "::warning::Download Neutron gagal (percobaan $i), coba lagi 60 detik"
-            sleep 60
-          done
-          [ "$ok" = true ] || { echo "::error::Neutron clang tidak bisa diunduh"; exit 1; }
+          bash <(curl -s https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman) -S
           echo "$HOME/neutron/bin" >> "$GITHUB_PATH"
           "$HOME/neutron/bin/clang" --version | head -n1
 
@@ -904,28 +897,6 @@ jobs:
           grep -rn "config PELT" init/Kconfig kernel/sched/Kconfig 2>/dev/null || echo "tidak ada opsi PELT halflife di source"
           echo "--- Thermal spoof ---"
           grep -n "15000\|thermal_zone_get_temp" drivers/thermal/thermal_helpers.c include/linux/thermal.h 2>/dev/null || true
-
-      - name: Fix definisi optprobe dobel (arm64)
-        run: |
-          cat > "$RUNNER_TEMP/fixopt.py" <<'PY'
-          import re
-          d = "arch/arm64/include/asm/"
-          k = open(d + "kprobes.h").read()
-          s = open(d + "probes.h").read()
-          if "struct arch_optimized_insn {" in k and "struct arch_optimized_insn {" in s:
-              s = re.sub(r"(?m)^extern __visible kprobe_opcode_t\s+(optinsn_slot|optprobe_template_\w+)\b[^;]*;\n", "", s)
-              s = re.sub(r"(?m)^#define MAX_OPT(IMIZED_LENGTH|INSN_SIZE)\b(.*\\\n)*.*\n", "", s)
-              s = re.sub(r"(?ms)^struct arch_optimized_insn \{.*?^\};\n", "", s)
-              open(d + "probes.h", "w").write(s)
-              print("Duplikat di probes.h dihapus")
-          else:
-              print("Tidak ada duplikat, dilewati")
-          PY
-          python3 "$RUNNER_TEMP/fixopt.py"
-          # OPTPROBES di source ini tidak bisa di-compile; kprobes biasa (dipakai KernelSU) tetap aktif
-          sed -i -E '/^[[:space:]]*select HAVE_OPTPROBES([[:space:]]|$)/d' arch/arm64/Kconfig
-          if grep -q "select HAVE_OPTPROBES" arch/arm64/Kconfig; then echo "::error::HAVE_OPTPROBES masih ada"; exit 1; fi
-          echo "--- probes.h ---"; cat arch/arm64/include/asm/probes.h
 
       - name: Build kernel
         env:
