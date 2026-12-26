@@ -6,11 +6,11 @@ on:
       source_repo:
         description: "Repo source kernel (owner/nama)"
         required: true
-        default: "LoggingNewMemory/ZoyaKernel-android12-5.10"
+        default: "kaelljjrimek969/kernel-a12-5.10"
       source_ref:
         description: "Branch source kernel"
         required: true
-        default: "zoyakernel-experimental"
+        default: "test"
       defconfig:
         description: "Defconfig (isi sesuai source, mis. gki_defconfig)"
         required: true
@@ -27,12 +27,17 @@ on:
       hz_mode:
         description: "Timer frequency (HZ). 500 ditambah lewat patch Kconfig"
         type: choice
-        default: "500"
+        default: "1200"
         options:
           - "250"
           - "300"
           - "500"
           - "1000"
+          - "1200"
+      ksu_enable:
+        description: "Integrasi KernelSU-Next"
+        type: boolean
+        default: true
       kaelltzyy_default:
         description: "Jadikan governor kaelltzyy sebagai default"
         type: boolean
@@ -75,6 +80,9 @@ env:
   KERNEL_NAME: Silent-Moon
   KERNEL_LOCALVERSION: Silent-Moon
   ARCH: arm64
+  KSU_REPO: KernelSU-Next/KernelSU-Next
+  KSU_BRANCH: next
+  KSU_REF: ""
   ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3
   TZ: Asia/Jakarta
 
@@ -214,6 +222,13 @@ jobs:
           echo "$HOME/neutron/bin" >> "$GITHUB_PATH"
           "$HOME/neutron/bin/clang" --version | head -n1
 
+      - name: Integrasi KernelSU-Next
+        if: ${{ inputs.ksu_enable }}
+        run: |
+          test -d drivers || { echo "Bukan di root source kernel: $(pwd)"; ls -la; exit 1; }
+          curl -fLSs "https://raw.githubusercontent.com/${KSU_REPO}/${KSU_BRANCH}/kernel/setup.sh" | bash -s ${KSU_REF}
+          ls -la
+
       - name: Tambah opsi timer HZ 500
         run: |
           python3 - <<'PY'
@@ -237,6 +252,22 @@ jobs:
           print("OK opsi HZ_500 ditambahkan ke kernel/Kconfig.hz")
           PY
           grep -n "HZ_500\|HZ_1000" kernel/Kconfig.hz || true
+
+      - name: Tambah opsi timer HZ 1200 (eksperimen)
+        run: |
+          python3 - <<'PY'
+          p = "kernel/Kconfig.hz"
+          s = open(p).read()
+          if "config HZ_1200" not in s:
+              a = "\tconfig HZ_1000\n"
+              b = "\tdefault 1000 if HZ_1000\n"
+              if a not in s or b not in s:
+                  raise SystemExit("HZ_1200: marker Kconfig.hz tidak ketemu")
+              blk = "\tconfig HZ_1200\n\t\tbool \"1200 HZ\"\n\thelp\n\t  Experimental.\n\n"
+              s = s.replace(a, blk + a, 1).replace(b, "\tdefault 1200 if HZ_1200\n" + b, 1)
+              open(p, "w").write(s)
+          PY
+          grep -n "HZ_1200" kernel/Kconfig.hz
 
       - name: Tambah governor Kaelltzyy
         run: |
@@ -948,7 +979,7 @@ jobs:
             echo "::warning::HZ_500 tidak ada di Kconfig.hz, fallback ke 1000"
             HZ_VAL=1000
           fi
-          scripts/config --file out/.config -d HZ_100 -d HZ_250 -d HZ_300 -d HZ_500 -d HZ_1000 \
+          scripts/config --file out/.config -d HZ_100 -d HZ_250 -d HZ_300 -d HZ_500 -d HZ_1000 -d HZ_1200 \
             -e "HZ_${HZ_VAL}" --set-val HZ "${HZ_VAL}"
           echo "Timer HZ: ${HZ_VAL}"
 
@@ -1052,8 +1083,10 @@ jobs:
             scripts/config --file out/.config -d RODATA_FULL_DEFAULT_ENABLED
           fi
 
-          # Kprobes untuk KernelSU bawaan source (KanaKSUCore)
-          scripts/config --file out/.config -e KPROBES -e KPROBE_EVENTS
+          # KernelSU-Next (hook pakai kprobe)
+          if [ "${{ inputs.ksu_enable }}" = "true" ]; then
+            scripts/config --file out/.config -e KSU -e KPROBES -e KPROBE_EVENTS
+          fi
 
           # Paket 4: crypto ARM64 CE/NEON, zram writeback off, autogroup off
           if [ "${{ inputs.tuning_pack }}" = "true" ]; then
