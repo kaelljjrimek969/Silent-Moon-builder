@@ -898,6 +898,25 @@ jobs:
           echo "--- Thermal spoof ---"
           grep -n "15000\|thermal_zone_get_temp" drivers/thermal/thermal_helpers.c include/linux/thermal.h 2>/dev/null || true
 
+      - name: Fix definisi optprobe dobel (arm64)
+        run: |
+          cat > "$RUNNER_TEMP/fixopt.py" <<'PY'
+          import re
+          d = "arch/arm64/include/asm/"
+          k = open(d + "kprobes.h").read()
+          s = open(d + "probes.h").read()
+          if "struct arch_optimized_insn {" in k and "struct arch_optimized_insn {" in s:
+              s = re.sub(r"(?m)^extern __visible kprobe_opcode_t\s+(optinsn_slot|optprobe_template_\w+)\b[^;]*;\n", "", s)
+              s = re.sub(r"(?m)^#define MAX_OPT(IMIZED_LENGTH|INSN_SIZE)\b(.*\\\n)*.*\n", "", s)
+              s = re.sub(r"(?ms)^struct arch_optimized_insn \{.*?^\};\n", "", s)
+              open(d + "probes.h", "w").write(s)
+              print("Duplikat di probes.h dihapus")
+          else:
+              print("Tidak ada duplikat, dilewati")
+          PY
+          python3 "$RUNNER_TEMP/fixopt.py"
+          echo "--- probes.h ---"; cat arch/arm64/include/asm/probes.h
+
       - name: Build kernel
         env:
           EXTRA_PACK: ${{ inputs.tuning_pack }}
