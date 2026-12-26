@@ -33,10 +33,6 @@ on:
           - "300"
           - "500"
           - "1000"
-      ksu_enable:
-        description: "Integrasi KernelSU-Next"
-        type: boolean
-        default: true
       kaelltzyy_default:
         description: "Jadikan governor kaelltzyy sebagai default"
         type: boolean
@@ -79,9 +75,6 @@ env:
   KERNEL_NAME: Silent-Moon
   KERNEL_LOCALVERSION: Silent-Moon
   ARCH: arm64
-  KSU_REPO: KernelSU-Next/KernelSU-Next
-  KSU_BRANCH: next
-  KSU_REF: ""
   ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3
   TZ: Asia/Jakarta
 
@@ -220,13 +213,6 @@ jobs:
           bash <(curl -s https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman) -S
           echo "$HOME/neutron/bin" >> "$GITHUB_PATH"
           "$HOME/neutron/bin/clang" --version | head -n1
-
-      - name: Integrasi KernelSU-Next
-        if: ${{ inputs.ksu_enable }}
-        run: |
-          test -d drivers || { echo "Bukan di root source kernel: $(pwd)"; ls -la; exit 1; }
-          curl -fLSs "https://raw.githubusercontent.com/${KSU_REPO}/${KSU_BRANCH}/kernel/setup.sh" | bash -s ${KSU_REF}
-          ls -la
 
       - name: Tambah opsi timer HZ 500
         run: |
@@ -1066,10 +1052,8 @@ jobs:
             scripts/config --file out/.config -d RODATA_FULL_DEFAULT_ENABLED
           fi
 
-          # KernelSU-Next (hook pakai kprobe)
-          if [ "${{ inputs.ksu_enable }}" = "true" ]; then
-            scripts/config --file out/.config -e KSU -e KPROBES -e KPROBE_EVENTS
-          fi
+          # Kprobes untuk KernelSU bawaan source (KanaKSUCore)
+          scripts/config --file out/.config -e KPROBES -e KPROBE_EVENTS
 
           # Paket 4: crypto ARM64 CE/NEON, zram writeback off, autogroup off
           if [ "${{ inputs.tuning_pack }}" = "true" ]; then
