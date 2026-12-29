@@ -1,0 +1,1297 @@
+name: Build Silent-Moon
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_repo:
+        description: "Repo source kernel (owner/nama)"
+        required: true
+        default: "kaelljjrimek969/kernel-a12-5.10"
+      source_ref:
+        description: "Branch source kernel"
+        required: true
+        default: "test"
+      defconfig:
+        description: "Defconfig (isi sesuai source, mis. gki_defconfig)"
+        required: true
+        default: "gki_defconfig"
+      lto_mode:
+        description: "LTO mode (hindari none di GKI: CFI ikut mati, modul vendor bisa gagal load)"
+        type: choice
+        default: "thin"
+        options:
+          - thin
+          - keep
+          - full
+          - none
+      hz_mode:
+        description: "Timer frequency (HZ). 500 ditambah lewat patch Kconfig"
+        type: choice
+        default: "1200"
+        options:
+          - "250"
+          - "300"
+          - "500"
+          - "1000"
+          - "1200"
+      ksu_enable:
+        description: "Integrasi KernelSU-Next"
+        type: boolean
+        default: true
+      kaelltzyy_default:
+        description: "Jadikan governor kaelltzyy sebagai default"
+        type: boolean
+        default: false
+      tuning_pack:
+        description: "Semua tuning gaming (brutal, sugov, TFO, LSE, vmstat, Polly, extra, pack2, smooth, RCU nocb, RODATA_FULL off, NGK). Matikan kalau bootloop"
+        type: boolean
+        default: true
+      eas_off:
+        description: "Matikan EAS (hanya berlaku kalau tuning_pack nyala). Default mati = EAS tetap nyala"
+        type: boolean
+        default: false
+      cpu_flags:
+        description: "Flag compiler CPU (mtune aman lintas ARMv8, mcpu khusus A76)"
+        type: choice
+        default: "mtune"
+        options:
+          - none
+          - mtune
+          - mcpu
+      zram_algo:
+        description: "Algoritma ZRAM default. lz4+zstd = MULTI-COMP (backport openEuler): lz4 utama, halaman idle direkompres zstd lewat sysfs recompress (butuh modul pemicu). ROM bisa menimpa algoritma lewat sysfs"
+        type: choice
+        default: "lz4"
+        options:
+          - lz4
+          - zstd
+          - lzo-rle
+          - lz4+zstd
+      oplus_assist:
+        description: "Oplus Sched Assist (driver procfs mandiri dari repo crown-main). Hanya berguna di ROM ColorOS/Oplus. Tes terpisah"
+        type: boolean
+        default: false
+      cpuidle_teo:
+        description: "cpuidle governor TEO (wakeup lebih responsif, baterai sedikit boros). Tes terpisah"
+        type: boolean
+        default: false
+
+env:
+  KERNEL_NAME: Silent-Moon
+  KERNEL_LOCALVERSION: Silent-Moon
+  ARCH: arm64
+  KSU_REPO: KernelSU-Next/KernelSU-Next
+  KSU_BRANCH: next
+  KSU_REF: ""
+  ANYKERNEL_REPO: https://github.com/osm0sis/AnyKernel3
+  TZ: Asia/Jakarta
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          repository: ${{ inputs.source_repo }}
+          ref: ${{ inputs.source_ref }}
+          token: ${{ secrets.GH_PAT || github.token }}
+          fetch-depth: 1
+          submodules: recursive
+
+      - name: Maksimalkan ruang disk + swap (di /mnt, 8G)
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /opt/hostedtoolcache/CodeQL
+          sudo swapoff -a || true
+          sudo rm -f /swapfile /mnt/swapfile
+          sudo fallocate -l 8G /mnt/swapfile
+          sudo chmod 600 /mnt/swapfile
+          sudo mkswap /mnt/swapfile
+          sudo swapon /mnt/swapfile
+          echo "--- spesifikasi runner ---"
+          nproc --all
+          df -h / /mnt
+          free -h
+
+      - name: Install dependensi
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            bc bison build-essential ccache curl flex git libelf-dev libssl-dev \
+            libncurses-dev lz4 python3 rsync unzip zip xz-utils zstd cpio \
+            libarchive-tools device-tree-compiler
+
+      - name: ZRAM multi-comp (backport openEuler OLK-5.10)
+        if: ${{ inputs.zram_algo == 'lz4+zstd' }}
+        run: |
+          set +e
+          ORIG=$(git rev-parse HEAD)
+          fail() {
+            echo "::warning::ZRAM multi-comp: $1 (dilewati, source dikembalikan seperti semula)"
+            git reset -q --hard "$ORIG"
+            git clean -fdq
+            exit 0
+          }
+          SHAS="8181e8a7b261a41fa124732e04a98d4d0fd36838 4f0e43dda09b6ffc1f6881dd7b607b1f9bdc5391 0ef6e28a321f0fd1df0afe445f24d9d7860a0908 c19a86db561521ffd880324ec82de8a16d37762a 75cd43470fe8373e5145b1b7ed724b85cb706dad 2f36b30ea0af5fe4b2e6b87e3eb87b84fc29e6b9 54b2a388cf5b479921ae7ec232c73e184f8ac974 851355d94c0a5c981ff17d3c7cc8815e0f51a026 3eecb330003b00236c245bb26d7a4479f1ab3e86 936f8b3ea4371d2a3add4de35599a48011da1f32 bfad37fcc5e8cd95f0fbe0e20de721e4fd7719b7 1067c4400a7e7b8ddb84a98ff70f9517684dd201 2ff365b388955ba5389fcb1d6435bbda554f1cfa 507302270f7270a161e5206f350a778dab07b4e7 f1e6c5483e90edfe6ad4b49895b0e0ddc42ec74c 84f941bab69b835eebfd830f88cc80ab6cb71904 f104fa0e0ae80c2423f1eedacfe11f65ed9111dd ce181ccd2de864d879da5907480a4e050d6501f8 48725698548b31cde64a20e5b8f7f14266db3f0c 422df59791720b2c7427fbd7cb728694343f1f3a"
+          FIX14="507302270f7270a161e5206f350a778dab07b4e7"
+          OE="$RUNNER_TEMP/oe"
+          ZP="$RUNNER_TEMP/zp"
+          rm -rf "$OE" "$ZP"; mkdir -p "$OE" "$ZP"
+          git -C "$OE" init -q
+          git -C "$OE" remote add origin https://github.com/openeuler-mirror/kernel.git
+          git -C "$OE" fetch -q --filter=blob:none --shallow-since=2023-06-01 origin OLK-5.10 \
+            || fail "fetch dari openeuler-mirror/kernel gagal"
+          i=0
+          for c in $SHAS; do
+            i=$((i+1)); n=$(printf "%02d" $i)
+            git -C "$OE" format-patch -1 --no-signature --stdout "$c" > "$ZP/$n-$c.patch" 2>/dev/null \
+              || fail "commit $c tidak ditemukan (branch berubah?)"
+            [ -s "$ZP/$n-$c.patch" ] || fail "patch $c kosong"
+          done
+
+          cat > "$RUNNER_TEMP/fix14.py" <<'PY'
+          p = "drivers/block/zram/zram_drv.c"
+          s = open(p).read()
+          pairs = [
+           ("\tif (!handle)\n\t\thandle = zs_malloc(zram->mem_pool, comp_len,",
+            "\tif (IS_ERR((void *)handle))\n\t\thandle = zs_malloc(zram->mem_pool, comp_len,"),
+           ("\tif (!handle) {\n\t\tzcomp_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);\n\t\tatomic64_inc(&zram->stats.writestall);",
+            "\tif (IS_ERR((void *)handle)) {\n\t\tzcomp_stream_put(zram->comps[ZRAM_PRIMARY_COMP]);\n\t\tatomic64_inc(&zram->stats.writestall);"),
+           ("\t\tif (handle)\n\t\t\tgoto compress_again;\n\t\treturn -ENOMEM;",
+            "\t\tif (!IS_ERR((void *)handle))\n\t\t\tgoto compress_again;\n\t\treturn PTR_ERR((void *)handle);"),
+          ]
+          for a, b in pairs:
+              assert s.count(a) == 1, ("pola tidak ketemu", a[:40], s.count(a))
+              s = s.replace(a, b, 1)
+          open(p, "w").write(s)
+          PY
+
+          for p in "$ZP"/*.patch; do
+            b=$(basename "$p")
+            git apply --whitespace=nowarn "$p" 2>/dev/null && continue
+            if patch -p1 -F3 --no-backup-if-mismatch -s < "$p" > "$RUNNER_TEMP/pt.log" 2>&1 \
+               && [ -z "$(find drivers/block/zram mm include Documentation -name '*.rej' 2>/dev/null | head -n1)" ]; then
+              continue
+            fi
+            case "$b" in
+              *"$FIX14"*)
+                python3 "$RUNNER_TEMP/fix14.py" \
+                  && find drivers/block/zram mm -name '*.rej' -delete \
+                  && continue ;;
+            esac
+            tail -n 12 "$RUNNER_TEMP/pt.log"
+            fail "patch $b tidak bisa diterapkan"
+          done
+          find drivers/block/zram mm include Documentation -name '*.orig' -delete 2>/dev/null
+
+          cat > "$RUNNER_TEMP/dsec.py" <<'PY'
+          p = "drivers/block/zram/zram_drv.c"
+          s = open(p).read()
+          a = 'static const char *default_compressor'
+          i = s.index(a); j = s.index("\n", i)
+          s = s[:j+1] + 'static const char *default_recomp_compressor = "zstd";\n' + s[j+1:]
+          g = "zram->comp_algs[prio] != default_compressor"
+          assert s.count(g) == 2, ("guard kfree", s.count(g))
+          s = s.replace(g, g + " &&\n\t    zram->comp_algs[prio] != default_recomp_compressor")
+          d = "\tcomp_algorithm_set(zram, ZRAM_PRIMARY_COMP, default_compressor);\n"
+          assert s.count(d) == 2, ("set default", s.count(d))
+          s = s.replace(d, d + "\tif (zcomp_available_algorithm(default_recomp_compressor))\n\t\tcomp_algorithm_set(zram, ZRAM_SECONDARY_COMP,\n\t\t\t\t   default_recomp_compressor);\n")
+          open(p, "w").write(s)
+          PY
+          python3 "$RUNNER_TEMP/dsec.py" || fail "patch algoritma sekunder default gagal"
+
+          grep -n "config ZRAM_MULTI_COMP" drivers/block/zram/Kconfig || fail "ZRAM_MULTI_COMP tidak ada setelah patch"
+          echo "OK: ZRAM multi-comp terpasang (20 commit, sekunder default zstd)"
+          echo "MULTICOMP_OK=true" >> "$GITHUB_ENV"
+
+      - name: Cache ccache
+        uses: actions/cache@v4
+        with:
+          path: ~/.ccache
+          key: ccache-${{ inputs.source_repo }}-${{ inputs.source_ref }}-${{ github.run_id }}
+          restore-keys: |
+            ccache-${{ inputs.source_repo }}-${{ inputs.source_ref }}-
+
+      - name: Download Neutron clang
+        run: |
+          mkdir -p "$HOME/neutron"
+          cd "$HOME/neutron"
+          bash <(curl -s https://raw.githubusercontent.com/Neutron-Toolchains/antman/main/antman) -S
+          echo "$HOME/neutron/bin" >> "$GITHUB_PATH"
+          "$HOME/neutron/bin/clang" --version | head -n1
+
+      - name: Integrasi KernelSU-Next
+        if: ${{ inputs.ksu_enable }}
+        run: |
+          test -d drivers || { echo "Bukan di root source kernel: $(pwd)"; ls -la; exit 1; }
+          curl -fLSs "https://raw.githubusercontent.com/${KSU_REPO}/${KSU_BRANCH}/kernel/setup.sh" | bash -s ${KSU_REF}
+          ls -la
+
+      - name: Tambah opsi timer HZ 500
+        run: |
+          python3 - <<'PY'
+          p = "kernel/Kconfig.hz"
+          try:
+              s = open(p).read()
+          except FileNotFoundError:
+              print("::warning::HZ_500: kernel/Kconfig.hz tidak ada (dilewati)"); raise SystemExit
+          if "config HZ_500" in s:
+              print("HZ_500 sudah ada di source, tidak perlu patch"); raise SystemExit
+          blk = ("\tconfig HZ_500\n"
+                 "\t\tbool \"500 HZ\"\n"
+                 "\thelp\n"
+                 "\t  500 Hz is a compromise between 300 Hz and 1000 Hz.\n\n")
+          a = "\tconfig HZ_1000\n"
+          b = "\tdefault 1000 if HZ_1000\n"
+          if a not in s or b not in s:
+              print("::warning::HZ_500: marker Kconfig.hz tidak ketemu (dilewati)"); raise SystemExit
+          s = s.replace(a, blk + a, 1).replace(b, "\tdefault 500 if HZ_500\n" + b, 1)
+          open(p, "w").write(s)
+          print("OK opsi HZ_500 ditambahkan ke kernel/Kconfig.hz")
+          PY
+          grep -n "HZ_500\|HZ_1000" kernel/Kconfig.hz || true
+
+      - name: Tambah opsi timer HZ 1200 (eksperimen)
+        run: |
+          python3 - <<'PY'
+          p = "kernel/Kconfig.hz"
+          s = open(p).read()
+          if "config HZ_1200" not in s:
+              a = "\tconfig HZ_1000\n"
+              b = "\tdefault 1000 if HZ_1000\n"
+              if a not in s or b not in s:
+                  raise SystemExit("HZ_1200: marker Kconfig.hz tidak ketemu")
+              blk = "\tconfig HZ_1200\n\t\tbool \"1200 HZ\"\n\thelp\n\t  Experimental.\n\n"
+              s = s.replace(a, blk + a, 1).replace(b, "\tdefault 1200 if HZ_1200\n" + b, 1)
+              open(p, "w").write(s)
+          PY
+          grep -n "HZ_1200" kernel/Kconfig.hz
+
+      - name: Tambah governor Kaelltzyy
+        run: |
+          cat > drivers/cpufreq/cpufreq_kaelltzyy.c <<'EOF'
+          // SPDX-License-Identifier: GPL-2.0-only
+          /*
+           * Governor Kaelltzyy (fork dari governor performance)
+           */
+          #include <linux/cpufreq.h>
+          #include <linux/init.h>
+          #include <linux/module.h>
+          #include <linux/workqueue.h>
+
+          static void cpufreq_gov_kaelltzyy_limits(struct cpufreq_policy *policy)
+          {
+              pr_debug("kaelltzyy: setting to %u kHz\n", policy->max);
+              __cpufreq_driver_target(policy, policy->max, CPUFREQ_RELATION_H);
+          }
+
+          #ifdef CONFIG_COMPACTION
+          extern void kaelltzyy_compact_memory(void);
+          static void kaelltzyy_compact_fn(struct work_struct *w)
+          {
+              kaelltzyy_compact_memory();
+          }
+          static DECLARE_WORK(kaelltzyy_compact_work, kaelltzyy_compact_fn);
+          #endif
+
+          /* Governor dipilih = mode game mulai -> proactive compaction */
+          static int cpufreq_gov_kaelltzyy_start(struct cpufreq_policy *policy)
+          {
+          #ifdef CONFIG_COMPACTION
+              schedule_work(&kaelltzyy_compact_work);
+          #endif
+              return 0;
+          }
+
+          static struct cpufreq_governor cpufreq_gov_kaelltzyy = {
+              .name   = "kaelltzyy",
+              .owner  = THIS_MODULE,
+              .flags  = CPUFREQ_GOV_STRICT_TARGET,
+              .start  = cpufreq_gov_kaelltzyy_start,
+              .limits = cpufreq_gov_kaelltzyy_limits,
+          };
+
+          #ifdef CONFIG_CPU_FREQ_DEFAULT_GOV_KAELLTZYY
+          struct cpufreq_governor *cpufreq_default_governor(void)
+          {
+              return &cpufreq_gov_kaelltzyy;
+          }
+          #endif
+
+          MODULE_AUTHOR("Kaell");
+          MODULE_DESCRIPTION("CPUfreq policy governor 'kaelltzyy'");
+          MODULE_LICENSE("GPL");
+
+          cpufreq_governor_init(cpufreq_gov_kaelltzyy);
+          cpufreq_governor_exit(cpufreq_gov_kaelltzyy);
+          EOF
+
+          sed -i '/cpufreq_performance.o/a obj-$(CONFIG_CPU_FREQ_GOV_KAELLTZYY)\t+= cpufreq_kaelltzyy.o' drivers/cpufreq/Makefile
+          grep -n kaelltzyy drivers/cpufreq/Makefile
+
+          python3 - <<'PY'
+          p = "drivers/cpufreq/Kconfig"
+          s = open(p).read()
+          gov = ("config CPU_FREQ_GOV_KAELLTZYY\n"
+                 "\ttristate \"'kaelltzyy' governor\"\n"
+                 "\thelp\n"
+                 "\t  Governor Kaelltzyy, fork dari governor performance.\n\n")
+          dflt = ("config CPU_FREQ_DEFAULT_GOV_KAELLTZYY\n"
+                  "\tbool \"kaelltzyy\"\n"
+                  "\tselect CPU_FREQ_GOV_KAELLTZYY\n"
+                  "\thelp\n"
+                  "\t  Pakai governor 'kaelltzyy' sebagai default.\n\n")
+          a = "config CPU_FREQ_GOV_PERFORMANCE\n"
+          b = "config CPU_FREQ_DEFAULT_GOV_PERFORMANCE\n"
+          assert a in s and b in s, "marker Kconfig tidak ketemu"
+          s = s.replace(a, gov + a, 1).replace(b, dflt + b, 1)
+          open(p, "w").write(s)
+          PY
+          grep -n -i kaelltzyy drivers/cpufreq/Kconfig
+
+      - name: Default VM + ZRAM + proactive compaction
+        env:
+          ZRAM_ALGO: ${{ inputs.zram_algo }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          ALGO = os.environ.get("ZRAM_ALGO", "lz4").split("+")[0]
+          def patch(path, pattern, repl, label, count=1):
+              try:
+                  s = open(path).read()
+              except FileNotFoundError:
+                  print(f"::warning::{label}: {path} tidak ada"); return
+              n, k = re.subn(pattern, repl, s, count=count, flags=re.S)
+              if k == 0:
+                  print(f"::warning::{label}: pola tidak ketemu di {path}"); return
+              open(path, "w").write(n); print(f"OK {label}")
+
+          patch("mm/page-writeback.c", r"int vm_dirty_ratio = \d+;", "int vm_dirty_ratio = 10;", "dirty_ratio")
+          patch("mm/page-writeback.c", r"int dirty_background_ratio = \d+;", "int dirty_background_ratio = 5;", "dirty_background_ratio")
+          patch("mm/page-writeback.c", r"(dirty_writeback_interval\s*=\s*)[^;]+;", r"\g<1>3 * 100;", "writeback_interval")
+          patch("mm/page-writeback.c", r"(dirty_expire_interval\s*=\s*)[^;]+;", r"\g<1>5 * 100;", "dirty_expire")
+          patch("fs/dcache.c", r"(sysctl_vfs_cache_pressure\s+__read_mostly\s*=\s*)\d+;", r"\g<1>50;", "vfs_cache_pressure")
+          patch("mm/vmscan.c", r"int vm_swappiness = \d+;", "int vm_swappiness = 20;", "swappiness_default")
+          patch("mm/page_alloc.c",
+                r"(new_min_free_kbytes\s*=\s*int_sqrt\(lowmem_kbytes\s*\*\s*16\);)",
+                r"\g<1>\n\tnew_min_free_kbytes += 5120;", "min_free_kbytes")
+          patch("mm/page_alloc.c", r"(int watermark_scale_factor\s*=\s*)\d+;", r"\g<1>30;", "watermark_scale_factor")
+          patch("mm/page_alloc.c", r"(int watermark_boost_factor[^=;]*=\s*)\d+;", r"\g<1>0;", "watermark_boost_factor")
+          patch("mm/oom_kill.c", r"(int sysctl_oom_dump_tasks\s*=\s*)\d+;", r"\g<1>0;", "oom_dump_tasks")
+          patch("include/linux/mm.h",
+                r"(#define DEFAULT_MAX_MAP_COUNT\s+)\(USHRT_MAX - MAPCOUNT_ELF_CORE_MARGIN\)",
+                r"\g<1>262144", "max_map_count")
+          patch("include/linux/mm.h", r"(VM_READAHEAD_PAGES\s+\(SZ_)128K", r"\g<1>512K", "readahead_512k")
+          patch("drivers/block/zram/zram_drv.c",
+                r'(default_compressor\s*=\s*)"[^"]*"\s*;',
+                r'\g<1>"' + ALGO + '";', "zram_default_" + ALGO)
+          patch("drivers/block/zram/zram_drv.c",
+                r'strcpy\(zram->compressor, compressor\);',
+                'strcpy(zram->compressor, zcomp_available_algorithm("%s") ? "%s" : compressor);' % (ALGO, ALGO),
+                "zram_force_" + ALGO)
+          patch("mm/swap.c", r"page_cluster = \d+;", "page_cluster = 0;", "page_cluster", count=0)
+
+          try:
+              c = open("mm/compaction.c").read()
+              if "kaelltzyy_compact_memory" not in c:
+                  c += """
+          #ifdef CONFIG_COMPACTION
+          void kaelltzyy_compact_memory(void)
+          {
+          	compact_nodes();
+          }
+          EXPORT_SYMBOL_GPL(kaelltzyy_compact_memory);
+          #endif
+          """
+                  open("mm/compaction.c", "w").write(c); print("OK compact helper")
+          except Exception as e:
+              print("::warning::compact helper gagal:", e)
+          PY
+          echo "--- cek zram di source ---"
+          grep -n "default_compressor\|zcomp_available_algorithm(\"lz4\")" drivers/block/zram/zram_drv.c || true
+
+      - name: Tuning gaming brutal (source scheduler)
+        if: ${{ inputs.tuning_pack }}
+        env:
+          EAS_OFF: ${{ inputs.eas_off }}
+        run: |
+          python3 - <<'PY'
+          import os, re
+          def patch(paths, pattern, repl, label):
+              done = False
+              for path in paths:
+                  try:
+                      s = open(path).read()
+                  except FileNotFoundError:
+                      continue
+                  n, k = re.subn(pattern, repl, s)
+                  if k:
+                      open(path, "w").write(n)
+                      print(f"OK {label} ({path}, {k}x)")
+                      done = True
+              if not done:
+                  print(f"::warning::{label}: pola tidak ketemu (dilewati, tidak fatal)")
+
+          sched = ["kernel/sched/fair.c", "kernel/sched/core.c", "kernel/sched/sched.h"]
+          patch(sched, r"(sysctl_sched_latency\s*=\s*)\d+(?:ULL|UL);", r"\g<1>3000000ULL;", "sched_latency 3ms")
+          patch(sched, r"(sysctl_sched_min_granularity\s*=\s*)\d+(?:ULL|UL);", r"\g<1>400000ULL;", "sched_min_granularity 0.4ms")
+          patch(sched, r"(sysctl_sched_wakeup_granularity\s*=\s*)\d+(?:ULL|UL);", r"\g<1>500000UL;", "sched_wakeup_granularity 0.5ms")
+          patch(sched, r"(sysctl_sched_migration_cost\s*=\s*)\d+(?:ULL|UL);", r"\g<1>200000UL;", "sched_migration_cost 0.2ms")
+          if os.environ.get("EAS_OFF") == "true":
+              patch(["kernel/sched/topology.c"], r"(sysctl_sched_energy_aware\s*=\s*)1;", r"\g<1>0;", "eas_off")
+          else:
+              print("EAS dibiarkan nyala (eas_off = false)")
+          patch(["net/ipv4/tcp_ipv4.c"], r"(sysctl_tcp_slow_start_after_idle\s*=\s*)1;", r"\g<1>0;", "tcp_slow_start_after_idle_off")
+          patch(["kernel/sched/fair.c"], r"(sched_burst_penalty_offset\s*=\s*)\d+;", r"\g<1>24;", "bore_penalty_offset 24")
+          PY
+          echo "--- ringkasan perubahan source ---"
+          git status --short | head -n 30 || true
+          git diff --stat | tail -n 20 || true
+          echo "--- diff sched (hanya baris berubah) ---"
+          git diff -U0 kernel/sched/ | grep -E '^[+-][^+-]' | head -n 60 || true
+
+      - name: Schedutil rate limit (naik cepat, turun pelan)
+        if: ${{ inputs.tuning_pack }}
+        run: |
+          python3 - <<'PY'
+          import re
+          p = "kernel/sched/cpufreq_schedutil.c"
+          try:
+              s = open(p).read()
+          except FileNotFoundError:
+              print("::warning::sugov: file tidak ada (dilewati)"); raise SystemExit
+          total = 0
+          s, k1 = re.subn(r"(tunables->up_rate_limit_us\s*=\s*)[^;]+;", r"\g<1>500;", s)
+          s, k2 = re.subn(r"(tunables->down_rate_limit_us\s*=\s*)[^;]+;", r"\g<1>20000;", s)
+          total += k1 + k2
+          if k1 == 0 and k2 == 0:
+              s, k3 = re.subn(r"(tunables->rate_limit_us\s*=\s*)[^;]+;", r"\g<1>1000;", s)
+              total += k3
+              if k3:
+                  print("OK sugov rate_limit_us = 1000 (versi single)")
+          else:
+              print(f"OK sugov up=500us down=20000us ({k1}x/{k2}x)")
+          if total:
+              open(p, "w").write(s)
+          else:
+              print("::warning::sugov: pola tidak ketemu (dilewati, tidak fatal)")
+          PY
+          git diff -U0 kernel/sched/cpufreq_schedutil.c | grep -E '^[+-][^+-]' | head -n 20 || true
+
+      - name: TCP Fast Open default (client + server)
+        if: ${{ inputs.tuning_pack }}
+        run: |
+          python3 - <<'PY'
+          import re
+          done = False
+          for path in ["net/ipv4/tcp_ipv4.c", "net/ipv4/tcp_fastopen.c"]:
+              try:
+                  s = open(path).read()
+              except FileNotFoundError:
+                  continue
+              n, k = re.subn(r"(sysctl_tcp_fastopen\s*=\s*)TFO_CLIENT_ENABLE;",
+                             r"\g<1>(TFO_CLIENT_ENABLE | TFO_SERVER_ENABLE);", s)
+              if k:
+                  open(path, "w").write(n)
+                  print(f"OK tcp_fastopen=3 ({path})")
+                  done = True
+          if not done:
+              print("::warning::tcp_fastopen: pola tidak ketemu (dilewati, tidak fatal)")
+          PY
+
+      - name: Interval vmstat 3 detik
+        if: ${{ inputs.tuning_pack }}
+        run: |
+          python3 - <<'PY'
+          import re
+          p = "mm/vmstat.c"
+          try:
+              s = open(p).read()
+          except FileNotFoundError:
+              print("::warning::vmstat: file tidak ada (dilewati)"); raise SystemExit
+          n, k = re.subn(r"(sysctl_stat_interval\s*__read_mostly\s*=\s*)HZ;", r"\g<1>(3 * HZ);", s)
+          if k:
+              open(p, "w").write(n)
+              print("OK vmstat stat_interval = 3 * HZ")
+          else:
+              print("::warning::vmstat: pola tidak ketemu (dilewati, tidak fatal)")
+          PY
+          git diff -U0 mm/vmstat.c | grep -E '^[+-][^+-]' | head -n 10 || true
+
+      - name: Paket tuning ekstra (scaling, iowait, net, compaction)
+        if: ${{ inputs.tuning_pack }}
+        run: |
+          python3 - <<'PY'
+          import re
+
+          def patch(key, label, paths, pattern, repl):
+              done = False
+              for path in paths:
+                  try:
+                      s = open(path).read()
+                  except FileNotFoundError:
+                      continue
+                  n, k = re.subn(pattern, repl, s)
+                  if k:
+                      open(path, "w").write(n)
+                      print(f"OK {key} {label} ({path}, {k}x)")
+                      done = True
+              if not done:
+                  print(f"::warning::{key} {label}: pola tidak ketemu (dilewati, tidak fatal)")
+
+          patch("1", "sched_tunable_scaling NONE", ["kernel/sched/fair.c"],
+                r"(sysctl_sched_tunable_scaling\s*=\s*)SCHED_TUNABLESCALING_LOG;",
+                r"\g<1>SCHED_TUNABLESCALING_NONE;")
+          patch("4", "iowait_boost_min 1/4", ["kernel/sched/cpufreq_schedutil.c"],
+                r"(#define\s+IOWAIT_BOOST_MIN\s+\(SCHED_CAPACITY_SCALE\s*/\s*)8\)",
+                r"\g<1>4)")
+          patch("7", "netdev_budget 600", ["net/core/dev.c"],
+                r"(int\s+netdev_budget\s+__read_mostly\s*=\s*)300;",
+                r"\g<1>600;")
+          patch("8", "tcp_mtu_probing 1", ["net/ipv4/tcp_ipv4.c"],
+                r"(sysctl_tcp_mtu_probing\s*=\s*)0;",
+                r"\g<1>1;")
+          patch("9", "tcp_notsent_lowat 128K", ["net/ipv4/tcp_ipv4.c", "net/ipv4/tcp.c"],
+                r"(sysctl_tcp_notsent_lowat\s*=\s*)UINT_MAX;",
+                r"\g<1>131072;")
+          patch("10", "compaction_proactiveness 0", ["mm/compaction.c"],
+                r"(sysctl_compaction_proactiveness\s*=\s*)\d+;",
+                r"\g<1>0;")
+          patch("11", "extfrag_threshold 700", ["mm/compaction.c"],
+                r"(sysctl_extfrag_threshold\s*=\s*)500;",
+                r"\g<1>700;")
+          PY
+          echo "--- diff paket tuning ---"
+          git diff -U0 kernel/sched/fair.c kernel/sched/cpufreq_schedutil.c net/core/dev.c net/ipv4 mm/compaction.c | grep -E '^[+-][^+-]' | head -n 60 || true
+
+      - name: Paket tuning 2 (patch kode, tanpa debug-off)
+        if: ${{ inputs.tuning_pack }}
+        run: |
+          python3 - <<'PY'
+          import re
+
+          def patch(key, label, paths, pattern, repl):
+              done = False
+              for path in paths:
+                  try:
+                      s = open(path).read()
+                  except FileNotFoundError:
+                      continue
+                  n, k = re.subn(pattern, repl, s)
+                  if k:
+                      open(path, "w").write(n)
+                      print(f"OK {key} {label} ({path}, {k}x)")
+                      done = True
+              if not done:
+                  print(f"::warning::{key} {label}: pola tidak ketemu (dilewati, tidak fatal)")
+
+          patch("a", "rcu blimit 20", ["kernel/rcu/tree.c"],
+                r"(static\s+long\s+blimit\s*=\s*)\d+;", r"\g<1>20;")
+          patch("a", "rcu qhimark 20000", ["kernel/rcu/tree.c"],
+                r"(static\s+long\s+qhimark\s*=\s*)\d+;", r"\g<1>20000;")
+          patch("b", "netdev_max_backlog 2000", ["net/core/dev.c"],
+                r"(int\s+netdev_max_backlog\s+__read_mostly\s*=\s*)\d+;", r"\g<1>2000;")
+          patch("b", "tcp_no_metrics_save 1", ["net/ipv4/tcp_metrics.c", "net/ipv4/tcp_ipv4.c"],
+                r"(sysctl_tcp_no_metrics_save\s*=\s*)0;", r"\g<1>1;")
+          patch("b", "tcp_fastopen blackhole timeout 0", ["net/ipv4/tcp_fastopen.c"],
+                r"(sysctl_tcp_fastopen_blackhole_detect_timeout\s*=\s*)\d+;", r"\g<1>0;")
+          PY
+          echo "--- diff pack2 ---"
+          git diff -U0 kernel/rcu net | grep -E '^[+-][^+-]' | head -n 60 || true
+
+      - name: Paket smooth (nr_migrate)
+        if: ${{ inputs.tuning_pack }}
+        run: |
+          python3 - <<'PY'
+          import re
+          def patch(label, paths, pattern, repl):
+              done = False
+              for path in paths:
+                  try:
+                      s = open(path).read()
+                  except FileNotFoundError:
+                      continue
+                  n, k = re.subn(pattern, repl, s)
+                  if k:
+                      open(path, "w").write(n)
+                      print(f"OK {label} ({path}, {k}x)")
+                      done = True
+              if not done:
+                  print(f"::warning::{label}: pola tidak ketemu (dilewati, tidak fatal)")
+
+          patch("sched_nr_migrate 16", ["kernel/sched/core.c", "kernel/sched/fair.c"],
+                r"(sysctl_sched_nr_migrate\s*=\s*)\d+;",
+                r"\g<1>16;")
+          PY
+          echo "--- diff pack smooth ---"
+          git diff -U0 mm/vmscan.c kernel/sched/core.c kernel/sched/fair.c | grep -E '^[+-][^+-]' | grep -E 'nr_migrate' || true
+
+      - name: Paket 4 (tcp_tw_reuse)
+        if: ${{ inputs.tuning_pack }}
+        run: |
+          python3 - <<'PY'
+          import re
+          done = False
+          for path in ["net/ipv4/tcp_ipv4.c", "net/ipv4/tcp.c"]:
+              try:
+                  s = open(path).read()
+              except FileNotFoundError:
+                  continue
+              n, k = re.subn(r"(sysctl_tcp_tw_reuse\s*=\s*)\d+;", r"\g<1>1;", s)
+              if k:
+                  open(path, "w").write(n)
+                  print(f"OK tcp_tw_reuse=1 ({path}, {k}x)")
+                  done = True
+          if not done:
+              print("::warning::tcp_tw_reuse: pola tidak ketemu (dilewati, tidak fatal)")
+          PY
+          git diff -U0 net/ipv4 | grep -E '^[+-][^+-]' | grep tw_reuse || true
+
+      - name: Paket NGK (fs/pipe, THP, BOE, VM, HRT)
+        if: ${{ inputs.tuning_pack }}
+        run: |
+          python3 - <<'PY'
+          import re
+
+          def patch(key, label, paths, pattern, repl, count=0):
+              done = False
+              for path in paths:
+                  try:
+                      s = open(path).read()
+                  except FileNotFoundError:
+                      continue
+                  n, k = re.subn(pattern, repl, s, count=count, flags=re.S)
+                  if k:
+                      open(path, "w").write(n)
+                      print(f"OK {key} {label} ({path}, {k}x)")
+                      done = True
+              if not done:
+                  print(f"::warning::{key} {label}: pola tidak ketemu (dilewati, tidak fatal)")
+
+          patch("N4", "pipe-max-size 1M", ["fs/pipe.c"],
+                r"(unsigned int pipe_max_size = )\d+;", r"\g<1>1048576;")
+          patch("N4", "pipe-user-pages-soft 64", ["fs/pipe.c"],
+                r"(unsigned long pipe_user_pages_soft = PIPE_DEF_BUFFERS \* )\d+;",
+                r"\g<1>64;")
+          patch("N9", "BOE burst penalty offset 24", ["kernel/sched/fair.c"],
+                r"(sched_burst_penalty_offset\s*=\s*)\d+;", r"\g<1>24;")
+          patch("M3", "min_free_kbytes +10MB", ["mm/page_alloc.c"],
+                r"(new_min_free_kbytes\s*=\s*int_sqrt\(lowmem_kbytes \* 16\);)",
+                r"\g<1>\n\tnew_min_free_kbytes += 10240;")
+          patch("M4", "watermark_scale_factor 30", ["mm/page_alloc.c"],
+                r"(int watermark_scale_factor = )\d+;", r"\g<1>30;")
+          patch("P5", "hrtimer monotonic", ["kernel/time/hrtimer.c"],
+                r"(hrtimer_resolution\s*=\s*)high_resolution_clock.resolution;",
+                r"\g<1>clocksource_default_clock->resolution;")
+          PY
+          git diff -U0 fs/pipe.c mm/huge_memory.c mm/page_alloc.c kernel/sched/fair.c kernel/time/hrtimer.c | grep -E '^[+-][^+-]' | head -n 40 || true
+
+      - name: Oplus Sched Assist (driver mandiri dari crown-main)
+        if: ${{ inputs.oplus_assist }}
+        run: |
+          set -e
+          if grep -rqE "^config OPLUS_SCHED_ASSIST$" --include='Kconfig*' drivers 2>/dev/null; then
+            echo "OPLUS_SCHED_ASSIST sudah ada di source, tidak perlu disalin"
+            exit 0
+          fi
+          SRC_SHA="b1225f3fa29a5143aeb48c166d47e5bfc5f084b1"
+          SRC_SUM="2e0dc1a5fcf225b6ec74ac2febe2464b3411845863e4f7f3d2c760f67e8868b8"
+          D="drivers/oplus_sched_assist"
+          mkdir -p "$D"
+          curl -fLSs "https://raw.githubusercontent.com/ValentineSCLAIR/kernel_android12-5.10/${SRC_SHA}/drivers/oplus/sched_assist.c" -o "$D/sched_assist.c"
+          echo "${SRC_SUM}  $D/sched_assist.c" | sha256sum -c -
+          printf 'config OPLUS_SCHED_ASSIST\n\tbool "OPLUS sched assist (driver mandiri, procfs)"\n\tdefault n\n' > "$D/Kconfig"
+          printf 'obj-$(CONFIG_OPLUS_SCHED_ASSIST) += sched_assist.o\n' > "$D/Makefile"
+          grep -q "oplus_sched_assist/" drivers/Makefile \
+            || printf '\nobj-$(CONFIG_OPLUS_SCHED_ASSIST)\t+= oplus_sched_assist/\n' >> drivers/Makefile
+          python3 - <<'PY'
+          p = "drivers/Kconfig"
+          s = open(p).read()
+          line = 'source "drivers/oplus_sched_assist/Kconfig"\n'
+          if line not in s:
+              i = s.rfind("endmenu")
+              assert i != -1, "endmenu tidak ketemu di drivers/Kconfig"
+              s = s[:i] + line + "\n" + s[i:]
+              open(p, "w").write(s)
+          print("OK Kconfig terpasang")
+          PY
+          tail -n 5 drivers/Makefile
+          grep -n "oplus_sched_assist" drivers/Kconfig drivers/Makefile
+
+      - name: Tambah NTSYNC (backport dari Linux v6.14)
+        run: |
+          set -e
+          if [ -f drivers/misc/ntsync.c ] && grep -q "config NTSYNC" drivers/misc/Kconfig; then
+            echo "NTSYNC sudah ada di source, dilewati"; exit 0
+          fi
+          U=https://raw.githubusercontent.com/torvalds/linux/v6.14
+          curl -fLSs "$U/drivers/misc/ntsync.c" -o drivers/misc/ntsync.c
+          curl -fLSs "$U/include/uapi/linux/ntsync.h" -o include/uapi/linux/ntsync.h
+          echo "2fb92d6befb6a67cfba3ccab51bd65bc313994fe5c20c1223d3b79cb74129e45  drivers/misc/ntsync.c" | sha256sum -c -
+          echo "006437ee52a3e04f921df77081eb5c21c44c71f598b10ac534c6ef9e78296262  include/uapi/linux/ntsync.h" | sha256sum -c -
+          sed -i '/#include <uapi\/linux\/ntsync.h>/a #ifndef lockdep_assert\n#define lockdep_assert(c) do { } while (0)\n#endif' drivers/misc/ntsync.c
+          echo 'obj-$(CONFIG_NTSYNC) += ntsync.o' >> drivers/misc/Makefile
+          sed -i '/^endmenu/i config NTSYNC\n\ttristate "NT synchronization primitive emulation"\n\tdefault y\n' drivers/misc/Kconfig
+          echo "OK NTSYNC terpasang"
+
+      - name: Thermal spoof 15°C + disable thermal throttling
+        run: |
+          cat > "$RUNNER_TEMP/thermal_spoof.py" <<'PYEOF'
+          import re, os
+
+          def patch_file(path, pattern, repl, label, count=0):
+              try:
+                  s = open(path).read()
+              except FileNotFoundError:
+                  print(f"::warning::{label}: {path} tidak ditemukan"); return False
+              n, k = re.subn(pattern, repl, s, count=count, flags=re.S)
+              if k == 0:
+                  print(f"::warning::{label}: pola tidak ketemu"); return False
+              open(path, "w").write(n)
+              print(f"OK {label} ({k}x)")
+              return True
+
+          # 1. thermal_helpers.c: inject spoof check di thermal_zone_get_temp()
+          p = "drivers/thermal/thermal_helpers.c"
+          try:
+              s = open(p).read()
+          except FileNotFoundError:
+              print("::warning::thermal_helpers.c tidak ada"); s = ""
+
+          if s:
+              pat = r'int\s+thermal_zone_get_temp\s*\(\s*struct\s+thermal_zone_device\s*\*\s*tz\s*,\s*int\s*\*\s*temp\s*\)'
+              m = re.search(pat, s)
+              if m:
+                  start = m.end()
+                  brace = s.find("{", start)
+                  if brace != -1:
+                      # cari kurung penutup fungsi dengan brace counting
+                      depth = 0
+                      i = brace
+                      while i < len(s):
+                          if s[i] == "{":
+                              depth += 1
+                          elif s[i] == "}":
+                              depth -= 1
+                              if depth == 0:
+                                  break
+                          i += 1
+                      body = s[brace:i]
+                      ml = body.find("mutex_unlock(&tz->lock);")
+                      inject = (
+                          "\n\t/* Thermal spoof: fake temp 15C, always on (no toggle) */\n"
+                          "\t*temp = 15000; /* 15C in millicelsius */\n"
+                          "\treturn 0;\n"
+                      )
+                      if ml != -1:
+                          inj_point = brace + ml + len("mutex_unlock(&tz->lock);")
+                          s = s[:inj_point] + inject + s[inj_point:]
+                      else:
+                          # fallback: inject tepat setelah buka kurung fungsi
+                          s = s[:brace+1] + inject + s[brace+1:]
+                          print("::warning::thermal_zone_get_temp: mutex_unlock tidak ketemu, inject di awal body")
+                      open(p, "w").write(s)
+                      print("OK thermal_zone_get_temp spoof inject")
+                  else:
+                      print("::warning::thermal_zone_get_temp: buka kurung tidak ketemu")
+              else:
+                  print("::warning::thermal_zone_get_temp: fungsi tidak ketemu")
+
+
+          PYEOF
+          python3 "$RUNNER_TEMP/thermal_spoof.py"
+
+      - name: Governor GPU tsukoyomi
+        run: |
+          if [ ! -f drivers/devfreq/governor.h ]; then
+            echo "::warning::tsukoyomi: drivers/devfreq tidak ada, dilewati"; exit 0
+          fi
+          cat > drivers/devfreq/governor_tsukoyomi.c <<'CEOF'
+          // SPDX-License-Identifier: GPL-2.0
+          /* tsukoyomi: devfreq GPU governor, naik cepat, turun pelan */
+          #include <linux/devfreq.h>
+          #include <linux/jiffies.h>
+          #include <linux/errno.h>
+          #include <linux/init.h>
+          #include <linux/kernel.h>
+          #include "governor.h"
+
+          #define TSUKI_UP_LOAD 45
+          #define TSUKI_HOLD_MS 100
+
+          static unsigned long tsuki_hold_until = INITIAL_JIFFIES;
+
+          static int tsuki_target(struct devfreq *df, unsigned long *freq)
+          {
+          	struct devfreq_dev_status *st;
+          	unsigned long cur, load, next;
+          	int err;
+
+          	err = devfreq_update_stats(df);
+          	if (err)
+          		return err;
+
+          	st = &df->last_status;
+          	cur = st->current_frequency;
+          	if (!st->total_time || !cur) {
+          		*freq = ULONG_MAX;
+          		return 0;
+          	}
+
+          	load = st->busy_time * 100 / st->total_time;
+          	if (load >= TSUKI_UP_LOAD) {
+          		tsuki_hold_until = jiffies + msecs_to_jiffies(TSUKI_HOLD_MS);
+          		*freq = ULONG_MAX;
+          		return 0;
+          	}
+
+          	/* tahan frekuensi sebentar setelah beban tinggi */
+          	if (time_before(jiffies, tsuki_hold_until)) {
+          		*freq = cur;
+          		return 0;
+          	}
+
+          	next = cur / TSUKI_UP_LOAD * load;
+          	/* turun paling banyak 1/16 per interval */
+          	*freq = max(next, cur - cur / 16);
+          	return 0;
+          }
+
+          static int tsuki_event(struct devfreq *df, unsigned int event, void *data)
+          {
+          	switch (event) {
+          	case DEVFREQ_GOV_START:
+          		devfreq_monitor_start(df);
+          		break;
+          	case DEVFREQ_GOV_STOP:
+          		devfreq_monitor_stop(df);
+          		break;
+          	case DEVFREQ_GOV_UPDATE_INTERVAL:
+          		devfreq_update_interval(df, (unsigned int *)data);
+          		break;
+          	case DEVFREQ_GOV_SUSPEND:
+          		devfreq_monitor_suspend(df);
+          		break;
+          	case DEVFREQ_GOV_RESUME:
+          		devfreq_monitor_resume(df);
+          		break;
+          	}
+          	return 0;
+          }
+
+          static struct devfreq_governor tsukoyomi_gov = {
+          	.name = "tsukoyomi",
+          	.get_target_freq = tsuki_target,
+          	.event_handler = tsuki_event,
+          };
+
+          static int __init tsukoyomi_init(void)
+          {
+          	return devfreq_add_governor(&tsukoyomi_gov);
+          }
+          subsys_initcall(tsukoyomi_init);
+          CEOF
+          grep -q governor_tsukoyomi drivers/devfreq/Makefile || echo 'obj-y += governor_tsukoyomi.o' >> drivers/devfreq/Makefile
+          echo "OK governor tsukoyomi ditambahkan"
+
+      - name: Info versi kernel
+        run: |
+          make kernelversion
+          git log -3 --oneline || true
+          echo "--- BORE ---"
+          grep -rn "SCHED_BORE" init/Kconfig kernel/sched/Kconfig 2>/dev/null | head -3 || true
+          echo "--- BORE tunables (nama parameter) ---"
+          grep -rn "burst" kernel/sched/fair.c kernel/sysctl.c include/linux/sched.h 2>/dev/null | head -n 40 || true
+          echo "--- BBR ---"
+          grep -n -i "bbrv3\|BBR v3" net/ipv4/tcp_bbr.c | head -3 || true
+          echo "--- cpuidle governor tersedia ---"
+          grep -n "config CPU_IDLE_GOV" drivers/cpuidle/Kconfig || true
+          echo "--- LSE atomics ---"
+          grep -n "config ARM64_LSE_ATOMICS\|config ARM64_USE_LSE_ATOMICS" arch/arm64/Kconfig || true
+          echo "--- PELT halflife ---"
+          grep -rn "config PELT" init/Kconfig kernel/sched/Kconfig 2>/dev/null || echo "tidak ada opsi PELT halflife di source"
+          echo "--- Thermal spoof ---"
+          grep -n "15000\|thermal_zone_get_temp" drivers/thermal/thermal_helpers.c include/linux/thermal.h 2>/dev/null || true
+
+      - name: Build kernel
+        env:
+          EXTRA_PACK: ${{ inputs.tuning_pack }}
+        run: |
+          set -o pipefail
+          export PATH="$HOME/neutron/bin:$PATH"
+          export CCACHE_DIR="$HOME/.ccache"
+          export CCACHE_MAXSIZE=5G
+          export CCACHE_BASEDIR="$PWD"
+          export KBUILD_BUILD_USER="kaell"
+          export KBUILD_BUILD_HOST="github-actions"
+          ccache -z || true
+
+          MAKE_ARGS=(ARCH=arm64 LLVM=1 LLVM_IAS=1 O=out
+            CROSS_COMPILE=aarch64-linux-gnu- CROSS_COMPILE_COMPAT=arm-linux-gnueabi-
+            CC="ccache clang")
+
+          make "${MAKE_ARGS[@]}" ${{ inputs.defconfig }}
+
+          # LTO
+          case "${{ inputs.lto_mode }}" in
+            keep)
+              echo "LTO: ikut defconfig"
+              ;;
+            thin)
+              scripts/config --file out/.config -d LTO_NONE -d LTO_CLANG_FULL -e LTO_CLANG_THIN
+              ;;
+            full)
+              scripts/config --file out/.config -d LTO_NONE -d LTO_CLANG_THIN -e LTO_CLANG_FULL
+              ;;
+            none)
+              scripts/config --file out/.config -e LTO_NONE -d LTO_CLANG_THIN -d LTO_CLANG_FULL
+              ;;
+          esac
+
+          # Governor Kaelltzyy (built-in, bukan module)
+          scripts/config --file out/.config -e CPU_FREQ_GOV_KAELLTZYY
+          if [ "${{ inputs.kaelltzyy_default }}" = "true" ]; then
+            scripts/config --file out/.config -d CPU_FREQ_DEFAULT_GOV_SCHEDUTIL -e CPU_FREQ_DEFAULT_GOV_KAELLTZYY
+          fi
+
+          # ZRAM + lz4 built-in (=y) supaya tidak butuh module
+          scripts/config --file out/.config \
+            -e ZRAM -e CRYPTO_LZ4 -e CRYPTO_LZ4HC -e LZ4_COMPRESS -e LZ4_DECOMPRESS
+          if grep -q "config ZRAM_DEF_COMP_LZ4$" drivers/block/zram/Kconfig; then
+            scripts/config --file out/.config \
+              -d ZRAM_DEF_COMP_LZORLE -d ZRAM_DEF_COMP_LZO -d ZRAM_DEF_COMP_ZSTD \
+              -d ZRAM_DEF_COMP_LZ4HC -d ZRAM_DEF_COMP_842 \
+              -e ZRAM_DEF_COMP_LZ4
+          fi
+          scripts/config --file out/.config -e COMPACTION
+
+          # ZRAM: pastikan backend algoritma pilihan tersedia (built-in)
+          case "${{ inputs.zram_algo }}" in
+            zstd)    scripts/config --file out/.config -e CRYPTO_ZSTD -e ZSTD_COMPRESS -e ZSTD_DECOMPRESS ;;
+            lzo-rle) scripts/config --file out/.config -e CRYPTO_LZO ;;
+          esac
+
+          # Timer frequency (pilihan hz_mode; 500 lewat opsi HZ_500 hasil patch Kconfig.hz)
+          HZ_VAL="${{ inputs.hz_mode }}"
+          if [ "$HZ_VAL" = "500" ] && ! grep -q "config HZ_500" kernel/Kconfig.hz; then
+            echo "::warning::HZ_500 tidak ada di Kconfig.hz, fallback ke 1000"
+            HZ_VAL=1000
+          fi
+          scripts/config --file out/.config -d HZ_100 -d HZ_250 -d HZ_300 -d HZ_500 -d HZ_1000 -d HZ_1200 \
+            -e "HZ_${HZ_VAL}" --set-val HZ "${HZ_VAL}"
+          echo "Timer HZ: ${HZ_VAL}"
+
+          # Uclamp (boost task game dari user-space)
+          scripts/config --file out/.config -e UCLAMP_TASK -e UCLAMP_TASK_GROUP
+
+          # Pack smooth: SLUB per-cpu partial (alokasi lebih cepat, hanya kalau symbol ada)
+          if [ "${{ inputs.tuning_pack }}" = "true" ]; then
+            if grep -rqE "^config SLUB_CPU_PARTIAL$" --include='Kconfig*' mm init 2>/dev/null; then
+              scripts/config --file out/.config -e SLUB_CPU_PARTIAL
+              echo "SLUB_CPU_PARTIAL aktif"
+            fi
+          fi
+
+          # RCU callback offload (opsional, toggle rcu_nocb)
+          if [ "${{ inputs.tuning_pack }}" = "true" ]; then
+            if grep -rqE "^config RCU_NOCB_CPU$" --include='Kconfig*' kernel init 2>/dev/null; then
+              scripts/config --file out/.config -e RCU_NOCB_CPU
+              echo "RCU_NOCB_CPU aktif"
+            else
+              echo "::warning::RCU_NOCB_CPU tidak ada di source, dilewati"
+            fi
+          fi
+
+          # Matikan power efficient workqueue
+          scripts/config --file out/.config -d WQ_POWER_EFFICIENT_DEFAULT
+
+          # RCU priority boost (butuh RCU_EXPERT)
+          scripts/config --file out/.config -e RCU_EXPERT -e RCU_BOOST --set-val RCU_BOOST_DELAY 500
+
+          # Optimasi -O3 (kalau symbol ada di source; KCFLAGS di bawah jadi fallback)
+          if grep -q "CC_OPTIMIZE_FOR_PERFORMANCE_O3" init/Kconfig; then
+            scripts/config --file out/.config -d CC_OPTIMIZE_FOR_PERFORMANCE -e CC_OPTIMIZE_FOR_PERFORMANCE_O3
+          fi
+
+          # ===== Tuning gaming brutal (semua built-in, tanpa module) =====
+          if [ "${{ inputs.tuning_pack }}" = "true" ]; then
+            # TCP BBR (v3 dari source) jadi default: ping game lebih stabil
+            scripts/config --file out/.config -e TCP_CONG_ADVANCED -e TCP_CONG_BBR \
+              -d DEFAULT_CUBIC -d DEFAULT_RENO -e DEFAULT_BBR --set-str DEFAULT_TCP_CONG "bbr"
+
+            # Qdisc default fq: pacing rapi berpasangan dengan BBR
+            scripts/config --file out/.config -e NET_SCH_FQ \
+              -d DEFAULT_PFIFO_FAST -d DEFAULT_FQ_CODEL -d DEFAULT_SFQ -e DEFAULT_FQ \
+              --set-str DEFAULT_NET_SCH "fq"
+
+            # Loglevel console kecil: printk tidak makan CPU
+            scripts/config --file out/.config --set-val CONSOLE_LOGLEVEL_DEFAULT 4
+
+            # BORE scheduler aktif kalau symbol-nya ada di source
+            if grep -rq "config SCHED_BORE" init/Kconfig kernel/sched/Kconfig 2>/dev/null; then
+              scripts/config --file out/.config -e SCHED_BORE
+            fi
+
+            # Memori: matikan zeroing halaman tiap alloc/free + tracking zram (overhead tanpa guna di HP)
+            scripts/config --file out/.config -d INIT_ON_ALLOC_DEFAULT_ON -d INIT_ON_FREE_DEFAULT_ON -d ZRAM_MEMORY_TRACKING
+
+            # Statistik zsmalloc (debug) off + mitigasi Spectre-BHB off (overhead tiap syscall di core A76)
+            scripts/config --file out/.config -d ZSMALLOC_STAT -d MITIGATE_SPECTRE_BRANCH_HISTORY
+
+            # Preempt penuh untuk latensi input/frame terendah
+            scripts/config --file out/.config -d PREEMPT_NONE -d PREEMPT_VOLUNTARY -e PREEMPT
+          fi
+
+          # ZRAM multi-comp: mode idle butuh memory tracking (menimpa pilihan brutal_tuning yang mematikannya)
+          # ZRAM_MEMORY_TRACKING di 5.10 depends on ZRAM && DEBUG_FS, jadi DEBUG_FS ikut dipastikan aktif
+          if [ "${MULTICOMP_OK:-false}" = "true" ]; then
+            scripts/config --file out/.config -e ZRAM_MULTI_COMP -e ZRAM_MEMORY_TRACKING \
+              -e ZSMALLOC -e DEBUG_FS -e CRYPTO_ZSTD -e ZSTD_COMPRESS -e ZSTD_DECOMPRESS
+            echo "ZRAM multi-comp: ZRAM_MULTI_COMP + ZRAM_MEMORY_TRACKING diminta aktif"
+          fi
+
+          # LSE atomics (dipatch runtime lewat alternatives, aman di CPU tanpa LSE)
+          if [ "${{ inputs.tuning_pack }}" = "true" ]; then
+            scripts/config --file out/.config -e ARM64_LSE_ATOMICS -e ARM64_USE_LSE_ATOMICS
+          fi
+
+          # Paket ekstra no 5: PELT half-life 16ms (hanya kalau symbol ada di source)
+          if [ "$EXTRA_PACK" = "true" ]; then
+            PELT_SYM=$(grep -rhoE "config PELT_(UTIL_)?HALFLIFE_16" init/Kconfig kernel/sched/Kconfig 2>/dev/null | head -n1 | awk '{print $2}') || true
+            if [ -n "$PELT_SYM" ]; then
+              scripts/config --file out/.config -e "$PELT_SYM"
+              echo "PELT: $PELT_SYM aktif"
+            else
+              echo "::warning::5 PELT half-life: opsi tidak ada di source, dilewati"
+            fi
+          fi
+
+          # cpuidle governor TEO (hanya kalau symbol ada di source)
+          if [ "${{ inputs.cpuidle_teo }}" = "true" ]; then
+            if grep -q "config CPU_IDLE_GOV_TEO" drivers/cpuidle/Kconfig; then
+              scripts/config --file out/.config -e CPU_IDLE_GOV_TEO -d CPU_IDLE_GOV_MENU
+              echo "cpuidle: TEO aktif, menu dimatikan"
+            else
+              echo "::warning::CPU_IDLE_GOV_TEO tidak ada di source, dilewati"
+            fi
+          fi
+
+          # RODATA_FULL off
+          if [ "${{ inputs.tuning_pack }}" = "true" ]; then
+            scripts/config --file out/.config -d RODATA_FULL_DEFAULT_ENABLED
+          fi
+
+          # KernelSU-Next (hook pakai kprobe)
+          if [ "${{ inputs.ksu_enable }}" = "true" ]; then
+            scripts/config --file out/.config -e KSU -e KPROBES -e KPROBE_EVENTS
+          fi
+
+          # Paket 4: crypto ARM64 CE/NEON, zram writeback off, autogroup off
+          if [ "${{ inputs.tuning_pack }}" = "true" ]; then
+            scripts/config --file out/.config \
+              -e ARM64_CRYPTO -e CRYPTO_AES_ARM64_CE -e CRYPTO_AES_ARM64_CE_BLK \
+              -e CRYPTO_SHA2_ARM64_CE -e CRYPTO_CHACHA20_NEON \
+              -d ZRAM_WRITEBACK -d SCHED_AUTOGROUP
+          fi
+
+          # Oplus Sched Assist (hanya kalau symbol ada di source)
+          if [ "${{ inputs.oplus_assist }}" = "true" ]; then
+            if grep -rqE "^config OPLUS_SCHED_ASSIST$" --include='Kconfig*' drivers 2>/dev/null; then
+              scripts/config --file out/.config -e OPLUS_SCHED_ASSIST
+              echo "OPLUS_SCHED_ASSIST diminta aktif"
+            else
+              echo "::warning::OPLUS_SCHED_ASSIST: symbol tidak ada, dilewati"
+            fi
+          fi
+
+          # Disable thermal throttling governors
+          scripts/config --file out/.config \
+            -d THERMAL_GOV_STEP_WISE -d THERMAL_GOV_FAIR_SHARE \
+            -d THERMAL_GOV_USER_SPACE -d THERMAL_GOV_POWER_ALLOCATOR \
+            -d THERMAL_GOV_BANG_BANG 2>/dev/null || true
+          # Keep thermal core + OF + writable trips
+          scripts/config --file out/.config \
+            -e THERMAL -e THERMAL_OF -e THERMAL_WRITABLE_TRIPS 2>/dev/null || true
+          echo "Thermal config applied (spoof sudah di-patch di code, tanpa toggle)"
+
+          # ===== Low-latency gaming config (guard: skip kalau symbol tidak ada di source) =====
+          for cfg in \
+            IO_URING:y \
+            CFS_BANDWIDTH:n \
+            CPU_FREQ_STAT:n \
+            AUDIT:n \
+            KSM:n \
+            ZSWAP:n \
+            SCHED_DEBUG:n \
+            SCHEDSTATS:n \
+            SLUB_DEBUG:n \
+            FTRACE:n \
+            DYNAMIC_DEBUG:n \
+            PRINTK_TIME:n \
+            DEBUG_INFO:n \
+            MAGIC_SYSRQ:n \
+            HARDENED_USERCOPY:n \
+            FORTIFY_SOURCE:n \
+            INIT_STACK_ALL_ZERO:n \
+            NET_RX_BUSY_POLL:y \
+            CLEANCACHE:n \
+            FRONTSWAP:n \
+            MEM_SOFT_DIRTY:n \
+          ; do
+            name="${cfg%%:*}"; val="${cfg##*:}"
+            if grep -rqE "^config ${name}\$" --include='Kconfig*' . 2>/dev/null; then
+              if [ "$val" = "y" ]; then
+                scripts/config --file out/.config -e "$name"
+              else
+                scripts/config --file out/.config -d "$name"
+              fi
+              echo "OK $name=$val"
+            else
+              echo "::warning::$name tidak ada di source, dilewati"
+            fi
+          done
+
+          # Nama kernel
+          scripts/config --file out/.config --set-str LOCALVERSION "-${KERNEL_LOCALVERSION}"
+          scripts/config --file out/.config -d LOCALVERSION_AUTO
+
+          make "${MAKE_ARGS[@]}" olddefconfig
+
+          if ! grep -q "^CONFIG_PM_DEVFREQ=y" out/.config; then
+            echo "::warning::CONFIG_PM_DEVFREQ tidak aktif, tsukoyomi tidak ikut ter-compile"
+          fi
+
+          if [ "${MULTICOMP_OK:-false}" = "true" ]; then
+            if grep -q "^CONFIG_ZRAM_MULTI_COMP=y" out/.config && grep -q "^CONFIG_ZRAM_MEMORY_TRACKING=y" out/.config; then
+              echo "OK ZRAM multi-comp + memory tracking aktif di .config"
+            else
+              echo "::warning::ZRAM multi-comp: tidak aktif penuh di .config (cek dependensi)"
+              echo "--- ZRAM_MULTI_COMP ---"; grep -E "ZRAM|ZSMALLOC|DEBUG_FS|CRYPTO_ZSTD|ZSTD" out/.config || true
+              grep -A8 -E "^config ZRAM_MULTI_COMP" drivers/block/zram/Kconfig || true
+              grep -A8 -E "^config ZRAM_MEMORY_TRACKING" drivers/block/zram/Kconfig || true
+            fi
+          fi
+
+
+          if [ "${{ inputs.oplus_assist }}" = "true" ]; then
+            if grep -q "^CONFIG_OPLUS_SCHED_ASSIST=y" out/.config; then
+              echo "OK OPLUS_SCHED_ASSIST aktif di .config"
+            else
+              echo "::warning::OPLUS_SCHED_ASSIST: tidak aktif di .config"
+            fi
+          fi
+
+          # Susun KCFLAGS
+          KCF="-O3 -Wno-error"
+
+          # Flag CPU
+          case "${{ inputs.cpu_flags }}" in
+            mtune) KCF="$KCF -mtune=cortex-a76" ;;
+            mcpu)  KCF="$KCF -mcpu=cortex-a76" ;;
+          esac
+
+          # N8. ARMv8.2-A + LSE (A76/A55 punya LSE; feature di-patch runtime lewat alternatives)
+          if [ "${{ inputs.tuning_pack }}" = "true" ]; then
+            N8F="-march=armv8.2-a+dotprod+fp16+crypto+lse"
+            # outline-atomics memanggil helper libgcc yang tidak ada di kernel: matikan kalau didukung
+            if echo 'int x;' | clang -x c -c - -o /dev/null $N8F -mno-outline-atomics 2>/dev/null; then
+              N8F="$N8F -mno-outline-atomics"
+            fi
+            KCF="$KCF $N8F"
+          fi
+
+          # Polly + inline (dicek dulu, karena tidak semua clang punya Polly)
+          if [ "${{ inputs.tuning_pack }}" = "true" ]; then
+            if echo 'int x;' | clang -x c -c - -o /dev/null \
+                 -mllvm -polly -mllvm -polly-vectorizer=stripmine 2>/dev/null; then
+              KCF="$KCF -mllvm -polly -mllvm -polly-run-dce -mllvm -polly-vectorizer=stripmine"
+              KCF="$KCF -mllvm -inline-threshold=500"
+              echo "Polly aktif"
+            else
+              echo "::warning::clang ini tidak mendukung Polly, dilewati"
+              KCF="$KCF -mllvm -inline-threshold=500"
+            fi
+          fi
+          echo "KCFLAGS: $KCF"
+
+          # Batasi paralelisme sesuai RAM (~2 GB per job), maksimal sebanyak core
+          MEM_GB=$(awk '/MemTotal/{print int($2/1048576)}' /proc/meminfo)
+          J=$(( MEM_GB / 2 ))
+          [ "$J" -gt "$(nproc --all)" ] && J=$(nproc --all)
+          [ "$J" -lt 1 ] && J=1
+          echo "Pakai -j$J (RAM ${MEM_GB}G, core $(nproc --all))"
+
+          # Lindungi proses runner dari OOM killer
+          for p in $(pgrep -f 'Runner.Listener|Runner.Worker'); do
+            echo -900 | sudo tee /proc/$p/oom_score_adj >/dev/null || true
+          done
+
+          nice -n 10 make "${MAKE_ARGS[@]}" KCFLAGS="$KCF" -j"$J" Image 2>&1 | tee build.log
+
+          ccache -s || true
+          test -f out/arch/arm64/boot/Image || { echo "Build gagal: Image tidak ada"; exit 1; }
+
+      - name: Cek hasil build
+        run: |
+          ls -lh out/arch/arm64/boot/Image
+          strings out/arch/arm64/boot/Image | grep -m1 "Linux version" || true
+          echo "--- zram default compressor di source (harus '${{ inputs.zram_algo }}') ---"
+          grep -n "default_compressor\|zcomp_available_algorithm(\"lz4\")" drivers/block/zram/zram_drv.c || true
+          grep -E '^CONFIG_(HZ|PREEMPT|INIT_ON|ZSMALLOC|MITIGATE_SPECTRE|SCHED_DEBUG|SCHEDSTATS|SCHED_BORE|UCLAMP|CC_OPTIMIZE|LOCALVERSION|LTO_CLANG|CFI_CLANG|MODVERSIONS|KSU|KPROBES|WQ_POWER_EFFICIENT|RCU_BOOST|RCU_EXPERT|ZRAM|CRYPTO_LZ4|TCP_CONG_BBR|DEFAULT_TCP_CONG|DEFAULT_BBR|DEFAULT_NET_SCH|DEFAULT_FQ|NET_SCH_FQ|CONSOLE_LOGLEVEL_DEFAULT|CPU_FREQ_GOV_KAELLTZYY|CPU_FREQ_DEFAULT_GOV|RODATA_FULL|ARM64_LSE_ATOMICS|ARM64_USE_LSE_ATOMICS|CPU_IDLE_GOV|PELT|SLUB_CPU_PARTIAL|RCU_NOCB_CPU|LRU_GEN|OPLUS_SCHED_ASSIST|CRYPTO_AES_ARM64|CRYPTO_SHA2_ARM64|CRYPTO_CHACHA20_NEON|SCHED_AUTOGROUP|ZRAM_WRITEBACK|THERMAL_GOV)' out/.config || true
+          cp out/.config silent-moon.config
+
+      - name: Package AnyKernel3
+        run: |
+          git clone --depth=1 "$ANYKERNEL_REPO" ak3
+          rm -rf ak3/.git ak3/README.md
+          cp out/arch/arm64/boot/Image ak3/Image
+          DATE=$(date +%Y%m%d-%H%M)
+          echo "ZIP_NAME=${KERNEL_NAME}-${DATE}" >> "$GITHUB_ENV"
+          cat > ak3/anykernel.sh <<'AKEOF'
+          ### AnyKernel3 - Silent-Moon GKI 5.10 (tanpa cek device, kernel saja)
+          properties() { '
+          kernel.string=Silent-Moon
+          do.devicecheck=0
+          do.modules=0
+          do.systemless=0
+          do.cleanup=1
+          do.cleanuponabort=0
+          supported.versions=
+          supported.patchlevels=
+          supported.vendorpatchlevels=
+          '; }
+
+          boot_attributes() {
+          set_perm_recursive 0 0 755 644 $RAMDISK/*;
+          set_perm_recursive 0 0 750 750 $RAMDISK/init* $RAMDISK/sbin;
+          }
+
+          BLOCK=boot;
+          IS_SLOT_DEVICE=auto;
+          RAMDISK_COMPRESSION=auto;
+          PATCH_VBMETA_FLAG=auto;
+
+          . tools/ak3-core.sh;
+
+          split_boot;
+          flash_boot;
+          AKEOF
+          cd ak3
+          zip -r9 "../${KERNEL_NAME}-${DATE}.zip" . -x "*.git*"
+
+      - name: Upload zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.ZIP_NAME }}
+          path: ${{ env.ZIP_NAME }}.zip
+
+      - name: Upload log
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-log
+          path: |
+            build.log
+            silent-moon.config
