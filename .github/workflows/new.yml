@@ -1228,6 +1228,12 @@ jobs:
             echo -900 | sudo tee /proc/$p/oom_score_adj >/dev/null || true
           done
 
+          # Generate SELinux headers (flask.h, av_permissions.h) sebelum compile
+          # KernelSU-Next include objsec.h yang butuh flask.h (generated header).
+          # Makefile rule: security/selinux/Makefile -> genheaders dari classmap.h.
+          nice -n 10 make "${MAKE_ARGS[@]}" -j"$J" security/selinux/flask.h security/selinux/av_permissions.h 2>&1 | tee genheaders.log
+          ls -l out/security/selinux/flask.h out/security/selinux/av_permissions.h || { echo "Gagal generate flask.h"; cat genheaders.log; exit 1; }
+
           nice -n 10 make "${MAKE_ARGS[@]}" KCFLAGS="$KCF" -j"$J" Image 2>&1 | tee build.log
 
           ccache -s || true
