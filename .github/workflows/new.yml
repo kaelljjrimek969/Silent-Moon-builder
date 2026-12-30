@@ -633,6 +633,8 @@ jobs:
         run: |
           python3 - <<'PY'
           import re
+          pattern = r"(sysctl_tcp_tw_reuse\s*=\s*)\d+;"
+          repl = r"\g<1>1;"
           done = False
           for path in ["net/ipv4/tcp_ipv4.c", "net/ipv4/tcp.c"]:
               try:
