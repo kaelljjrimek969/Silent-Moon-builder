@@ -639,7 +639,7 @@ jobs:
                   s = open(path).read()
               except FileNotFoundError:
                   continue
-              n, k = re.subn(r"(sysctl_tcp_tw_reuse\s*=\s*)\d+;", r"\g<1>1;", s)
+              n, k = re.subn(pattern, repl, s)
               if k:
                   open(path, "w").write(n)
                   print(f"OK tcp_tw_reuse=1 ({path}, {k}x)")
@@ -1085,7 +1085,7 @@ jobs:
 
           # KernelSU-Next (hook pakai kprobe)
           if [ "${{ inputs.ksu_enable }}" = "true" ]; then
-            scripts/config --file out/.config -e KSU -e KPROBES -e KPROBE_EVENTS
+            scripts/config --file out/.config -e KSU -e KPROBES -e KPROBE_EVENTS -e SECURITY_SELINUX -e SECURITY_SELINUX_BOOTPARAM -e SECURITY_SELINUX_DEVELOP
           fi
 
           # Paket 4: crypto ARM64 CE/NEON, zram writeback off, autogroup off
